@@ -1,0 +1,254 @@
+import 'package:language_app/core/database/database_constants.dart';
+import 'package:language_app/core/database/database_helper.dart';
+import 'package:language_app/core/domain/sync_status.dart';
+import 'package:language_app/features/auth/application/auth_service.dart';
+import 'package:language_app/features/cards/domain/flashcard.dart';
+
+class CardRepository {
+  final DatabaseHelper _dbHelper;
+  final AuthService _authService;
+
+  CardRepository({DatabaseHelper? dbHelper, AuthService? authService})
+    : _dbHelper = dbHelper ?? DatabaseHelper.instance,
+      _authService = authService ?? AuthService();
+
+  Future<Flashcard> create(Flashcard card) async {
+    final db = await _dbHelper.database;
+    final userId = card.userId.isEmpty
+        ? await _authService.getCurrentUserId()
+        : card.userId;
+    final syncReady = card.copyWith(
+      syncStatus: SyncStatus.pending,
+      userId: userId,
+    );
+    await db.insert(DatabaseConstants.tableCards, syncReady.toMap());
+    return syncReady;
+  }
+
+  Future<Flashcard?> getById(String cardId) async {
+    final db = await _dbHelper.database;
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where:
+          '${DatabaseConstants.colCardId} = ? AND ${DatabaseConstants.colIsDeleted} = 0',
+      whereArgs: [cardId],
+    );
+    if (rows.isEmpty) return null;
+    return Flashcard.fromMap(rows.first);
+  }
+
+  /// Returns non-deleted cards for [deckId], ordered by creation time.
+  /// Optional [limit]/[offset] support pagination.
+  Future<List<Flashcard>> getByDeckId(
+    String deckId, {
+    int? limit,
+    int? offset,
+  }) async {
+    if (limit != null && limit <= 0) {
+      throw ArgumentError.value(limit, 'limit', 'must be > 0');
+    }
+    if (offset != null && offset < 0) {
+      throw ArgumentError.value(offset, 'offset', 'must be >= 0');
+    }
+    final db = await _dbHelper.database;
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where:
+          '${DatabaseConstants.colDeckId} = ? AND ${DatabaseConstants.colIsDeleted} = 0',
+      whereArgs: [deckId],
+      orderBy: DatabaseConstants.colCreatedAt,
+      limit: limit,
+      offset: offset,
+    );
+    return rows.map(Flashcard.fromMap).toList();
+  }
+
+  /// Returns non-deleted cards due on or before [asOf] (defaults to now),
+  /// ordered by due date. Uses the `idx_cards_deck_due` composite index.
+  Future<List<Flashcard>> getDueCards(String deckId, {DateTime? asOf}) async {
+    final db = await _dbHelper.database;
+    final cutoff = (asOf ?? DateTime.now()).toUtc().toIso8601String();
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where:
+          '${DatabaseConstants.colDeckId} = ? AND ${DatabaseConstants.colIsDeleted} = 0 AND ${DatabaseConstants.colDueDate} <= ?',
+      whereArgs: [deckId, cutoff],
+      orderBy: DatabaseConstants.colDueDate,
+    );
+    return rows.map(Flashcard.fromMap).toList();
+  }
+
+  /// Returns the number of non-deleted cards in [deckId].
+  Future<int> countByDeckId(String deckId) async {
+    final db = await _dbHelper.database;
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) AS c FROM ${DatabaseConstants.tableCards} '
+      'WHERE ${DatabaseConstants.colDeckId} = ? AND ${DatabaseConstants.colIsDeleted} = 0',
+      [deckId],
+    );
+    return result.first['c'] as int;
+  }
+
+  /// Returns the number of non-deleted cards due on or before now in [deckId].
+  Future<int> countDueByDeckId(String deckId) async {
+    final db = await _dbHelper.database;
+    final cutoff = DateTime.now().toUtc().toIso8601String();
+    final result = await db.rawQuery(
+      'SELECT COUNT(*) AS c FROM ${DatabaseConstants.tableCards} '
+      'WHERE ${DatabaseConstants.colDeckId} = ? AND ${DatabaseConstants.colIsDeleted} = 0 '
+      'AND ${DatabaseConstants.colDueDate} <= ?',
+      [deckId, cutoff],
+    );
+    return result.first['c'] as int;
+  }
+
+  /// Returns all non-deleted cards across all decks, ordered by creation time.
+  Future<List<Flashcard>> getAllCards() async {
+    final db = await _dbHelper.database;
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where: '${DatabaseConstants.colIsDeleted} = 0',
+      orderBy: DatabaseConstants.colCreatedAt,
+    );
+    return rows.map(Flashcard.fromMap).toList();
+  }
+
+  /// Returns non-deleted cards belonging to any of the given [deckIds].
+  Future<List<Flashcard>> getByDeckIds(List<String> deckIds) async {
+    if (deckIds.isEmpty) return [];
+    final db = await _dbHelper.database;
+    final placeholders = List.filled(deckIds.length, '?').join(',');
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where:
+          '${DatabaseConstants.colDeckId} IN ($placeholders) AND ${DatabaseConstants.colIsDeleted} = 0',
+      whereArgs: deckIds,
+      orderBy: DatabaseConstants.colCreatedAt,
+    );
+    return rows.map(Flashcard.fromMap).toList();
+  }
+
+  /// Returns the number of non-deleted cards due on each local calendar day.
+  /// Keys are dates (time portion zeroed), values are counts.
+  /// Uses SQLite's 'localtime' modifier so UTC timestamps are grouped by the
+  /// user's local calendar day rather than the UTC day.
+  Future<Map<DateTime, int>> getDueDateCounts() async {
+    final db = await _dbHelper.database;
+    final rows = await db.rawQuery(
+      'SELECT DATE(${DatabaseConstants.colDueDate}, \'localtime\') AS day, COUNT(*) AS c '
+      'FROM ${DatabaseConstants.tableCards} '
+      'WHERE ${DatabaseConstants.colIsDeleted} = 0 '
+      'GROUP BY day',
+    );
+    return {
+      for (final row in rows)
+        DateTime.parse(row['day'] as String): row['c'] as int,
+    };
+  }
+
+  /// Returns distinct local calendar days that have non-deleted cards due on
+  /// or after today. Uses SQLite's 'localtime' modifier so UTC timestamps are
+  /// grouped by the user's local calendar day.
+  Future<List<DateTime>> getDistinctDueDates() async {
+    final db = await _dbHelper.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+    final rows = await db.rawQuery(
+      'SELECT DISTINCT DATE(${DatabaseConstants.colDueDate}, \'localtime\') AS day '
+      'FROM ${DatabaseConstants.tableCards} '
+      'WHERE ${DatabaseConstants.colIsDeleted} = 0 '
+      'AND DATE(${DatabaseConstants.colDueDate}, \'localtime\') >= DATE(?, \'localtime\') '
+      'ORDER BY day ASC',
+      [now],
+    );
+    return rows.map((row) => DateTime.parse(row['day'] as String)).toList();
+  }
+
+  /// Returns true if a non-deleted card with [front] text exists in [deckId].
+  /// Use [excludeCardId] to skip self when editing.
+  Future<bool> frontExistsInDeck({
+    required String front,
+    required String deckId,
+    String? excludeCardId,
+  }) async {
+    final db = await _dbHelper.database;
+    final whereParts = <String>[
+      '${DatabaseConstants.colIsDeleted} = 0',
+      '${DatabaseConstants.colDeckId} = ?',
+      'LOWER(${DatabaseConstants.colFront}) = LOWER(?)',
+    ];
+    final whereArgs = <Object>[deckId, front.trim()];
+
+    if (excludeCardId != null) {
+      whereParts.add('${DatabaseConstants.colCardId} != ?');
+      whereArgs.add(excludeCardId);
+    }
+
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where: whereParts.join(' AND '),
+      whereArgs: whereArgs,
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  Future<Flashcard> update(Flashcard card) async {
+    final db = await _dbHelper.database;
+    final updated = card.copyWith(
+      updatedAt: DateTime.now(),
+      syncStatus: SyncStatus.pending,
+    );
+    await db.update(
+      DatabaseConstants.tableCards,
+      updated.toMap(),
+      where: '${DatabaseConstants.colCardId} = ?',
+      whereArgs: [card.cardId],
+    );
+    return updated;
+  }
+
+  Future<void> delete(String cardId) async {
+    final db = await _dbHelper.database;
+    final now = DateTime.now().toUtc().toIso8601String();
+    await db.update(
+      DatabaseConstants.tableCards,
+      {
+        DatabaseConstants.colIsDeleted: 1,
+        DatabaseConstants.colUpdatedAt: now,
+        DatabaseConstants.colSyncStatus: SyncStatus.pending.name,
+      },
+      where: '${DatabaseConstants.colCardId} = ?',
+      whereArgs: [cardId],
+    );
+  }
+
+  /// Returns all cards with pending sync status.
+  Future<List<Flashcard>> getUnsynced() async {
+    final db = await _dbHelper.database;
+    final rows = await db.query(
+      DatabaseConstants.tableCards,
+      where: '${DatabaseConstants.colSyncStatus} != ?',
+      whereArgs: [SyncStatus.synced.name],
+    );
+    return rows.map(Flashcard.fromMap).toList();
+  }
+
+  /// Marks the given cards as synced, guarded by [updated_at] to prevent
+  /// a TOCTOU race: if a row was modified between push and markSynced,
+  /// the guard ensures it stays pending for the next sync cycle.
+  Future<void> markSynced(Map<String, String> idToUpdatedAt) async {
+    if (idToUpdatedAt.isEmpty) return;
+    final db = await _dbHelper.database;
+    await db.transaction((txn) async {
+      for (final entry in idToUpdatedAt.entries) {
+        await txn.update(
+          DatabaseConstants.tableCards,
+          {DatabaseConstants.colSyncStatus: SyncStatus.synced.name},
+          where:
+              '${DatabaseConstants.colCardId} = ? AND ${DatabaseConstants.colUpdatedAt} = ?',
+          whereArgs: [entry.key, entry.value],
+        );
+      }
+    });
+  }
+}
